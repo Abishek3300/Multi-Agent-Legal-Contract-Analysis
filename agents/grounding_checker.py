@@ -1,7 +1,5 @@
 from pydantic import BaseModel, Field
 from strands import Agent
-from strands.models.gemini import GeminiModel
-from google.genai import Client
 from config.settings import settings
 
 class GroundingCheckResult(BaseModel):
@@ -15,9 +13,8 @@ class GroundingChecker:
       - Layer 2 (LLM Entailment): Verifies the semantic claim matches the actual contract citation text.
     """
     def __init__(self):
-        # We assume the caller checks settings config first
-        client = Client(api_key=settings.gemini_api_key)
-        self.model = GeminiModel(client=client, model_id=settings.gemini_model_id)
+        from agents.model_factory import get_llm_model
+        self.model = get_llm_model()
         
         self.agent = Agent(
             model=self.model,
@@ -59,3 +56,27 @@ class GroundingChecker:
             "Evaluate if the citation supports the claim."
         )
         return self.agent.structured_output(GroundingCheckResult, prompt=prompt)
+
+    async def check_claim_async(self, claim: str, citation: str, parent_chunk_text: str) -> GroundingCheckResult:
+        import re
+        
+        clean_citation = citation.strip()
+        
+        def normalize(t: str) -> str:
+            return re.sub(r'\s+', ' ', t).strip()
+            
+        if normalize(clean_citation) not in normalize(parent_chunk_text):
+            return GroundingCheckResult(
+                entailed=False,
+                reasoning=(
+                    "Deterministic Check FAILED: The citation is not a verbatim substring of the raw parent chunk. "
+                    "This suggests a hallucinated or modified citation."
+                )
+            )
+            
+        prompt = (
+            f"Claim: {claim}\n\n"
+            f"Verbatim Citation: {clean_citation}\n\n"
+            "Evaluate if the citation supports the claim."
+        )
+        return await self.agent.structured_output_async(GroundingCheckResult, prompt=prompt)

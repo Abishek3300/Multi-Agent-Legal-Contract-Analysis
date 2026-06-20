@@ -1,8 +1,6 @@
 import os
 from typing import List, Dict, Any, Optional
 from strands import Agent
-from strands.models.gemini import GeminiModel
-from google.genai import Client
 
 from config.settings import settings
 from storage.postgres_client import PostgresClient
@@ -33,9 +31,9 @@ class QueryPipeline:
         self.pg_client = PostgresClient()
         self.qdrant_client = QdrantClientWrapper()
         
-        # Initialize official GenAI client and Strands Gemini wrapper for synthesis
-        client = Client(api_key=settings.gemini_api_key)
-        self.model = GeminiModel(client=client, model_id=settings.gemini_model_id)
+        # Initialize the configured LLM model for synthesis
+        from agents.model_factory import get_llm_model
+        self.model = get_llm_model()
         
         self.synthesis_agent = Agent(
             model=self.model,
@@ -44,13 +42,37 @@ class QueryPipeline:
                 "Your role is to compile and synthesize findings from specialist agents into a final answer.\n"
                 "For every finding, you must:\n"
                 "1. Provide a direct, clear answer to the user's query.\n"
-                "2. Explicitly cite the source file, page number, and character offsets (start -> end).\n"
+                "2. Explicitly cite the source file, page number, and character offsets (start -> end) in the format:\n"
+                "   `(Source: <filename>, Page: <page_no> (char <start>-><end>))` or similar inline.\n"
                 "3. Verbatim quote the cited text to prove grounding.\n"
                 "4. If any specialist's claim failed the grounding check, explicitly mention that the claim "
                 "was ungrounded/hallucinated and exclude it from the main answer.\n"
                 "5. Present comparisons and aggregations using markdown tables or timelines where applicable."
             )
         )
+
+    def _resolve_page_number(
+        self,
+        char_start: Optional[int],
+        char_end: Optional[int],
+        parents: List[Dict[str, Any]]
+    ) -> Optional[str]:
+        """Resolves absolute character offsets to a page range string (e.g. '3' or '2-3') using parent chunks."""
+        if char_start is None or char_end is None or not parents:
+            return None
+        matched_pages = set()
+        for p in parents:
+            # Check if there is overlap between [char_start, char_end] and the parent chunk's range [p['char_start'], p['char_end']]
+            if max(char_start, p['char_start']) <= min(char_end, p['char_end']):
+                matched_pages.add(p['page_start'])
+                matched_pages.add(p['page_end'])
+        if not matched_pages:
+            return None
+        min_page = min(matched_pages)
+        max_page = max(matched_pages)
+        if min_page == max_page:
+            return str(min_page)
+        return f"{min_page}-{max_page}"
 
     def _get_all_documents(self) -> List[Dict[str, str]]:
         """Helper to get all documents stored in PostgreSQL."""
@@ -104,12 +126,71 @@ class QueryPipeline:
         context_text = "\n\n".join(context_parts)
         return context_text, retrieved_parents
 
-    def execute_query(self, user_query: str) -> str:
+    async def _analyze_doc_aggregation(self, doc: Dict[str, str], sub_query: str, semaphore: Any) -> Dict[str, Any]:
+        """Runs the aggregation agent for a single document under bounded concurrency."""
+        async with semaphore:
+            doc_id = doc['document_id']
+            context_text, parents = self._retrieve_context_for_query(sub_query, document_id=doc_id)
+            res = await self.aggregation_agent.analyze_async(sub_query, context_text)
+            
+            items_checked = []
+            doc_context = "\n\n".join(p['raw_text'] for p in parents)
+            for item in res.items:
+                grounded = True
+                g_res_text = ""
+                if item.status == "present" and item.citation and doc_context:
+                    g_res = await self.grounding_checker.check_claim_async(item.reasoning, item.citation, doc_context)
+                    grounded = g_res.entailed
+                    g_res_text = g_res.reasoning
+                
+                page_no = self._resolve_page_number(item.char_start, item.char_end, parents)
+                items_checked.append({
+                    **item.model_dump(),
+                    "grounded": grounded,
+                    "grounding_reason": g_res_text,
+                    "page_number": page_no
+                })
+            return {
+                "reasoning": res.reasoning,
+                "items": items_checked
+            }
+
+    async def _analyze_doc_timeline(self, doc: Dict[str, str], sub_query: str, semaphore: Any) -> Dict[str, Any]:
+        """Runs the timeline agent for a single document under bounded concurrency."""
+        async with semaphore:
+            doc_id = doc['document_id']
+            context_text, parents = self._retrieve_context_for_query(sub_query, document_id=doc_id)
+            res = await self.timeline_agent.analyze_async(sub_query, context_text)
+            
+            events_checked = []
+            doc_context = "\n\n".join(p['raw_text'] for p in parents)
+            for event in res.events:
+                grounded = True
+                g_res_text = ""
+                if doc_context:
+                    g_res = await self.grounding_checker.check_claim_async(event.obligation, event.citation, doc_context)
+                    grounded = g_res.entailed
+                    g_res_text = g_res.reasoning
+                
+                page_no = self._resolve_page_number(event.char_start, event.char_end, parents)
+                events_checked.append({
+                    **event.model_dump(),
+                    "grounded": grounded,
+                    "grounding_reason": g_res_text,
+                    "page_number": page_no
+                })
+            return {
+                "reasoning": res.reasoning,
+                "events": events_checked
+            }
+
+    async def execute_query(self, user_query: str) -> str:
         """
-        Main pipeline execution entry point.
+        Main pipeline execution entry point (fully asynchronous).
         """
+        import asyncio
         print(f"Routing query: {repr(user_query)}")
-        plan: ExecutionPlan = self.router.route_query(user_query)
+        plan: ExecutionPlan = await self.router.route_query_async(user_query)
         print(f"Execution Plan: {plan.reasoning}")
         
         all_findings = []
@@ -120,29 +201,33 @@ class QueryPipeline:
             print(f"\nExecuting Sub-task: Agent={agent_type} | Query={sub_query}")
             
             if agent_type == "absence":
-                # Absence agent: retrieve candidates across all or a specific doc if named
-                # For this implementation, we search globally, and let the agent check
+                # Absence agent: retrieve candidates globally, run LLM analysis
                 context_text, parents = self._retrieve_context_for_query(sub_query)
-                res = self.absence_agent.analyze(sub_query, context_text)
+                res = await self.absence_agent.analyze_async(sub_query, context_text)
                 
                 # Grounding Check
                 grounded = True
                 grounding_reason = ""
+                doc_parents = []
                 if res.present and res.citation:
-                    # Find matching parent
-                    matching_parent = next((p for p in parents if p['document_id'] == res.citation), None)
-                    # If not found, check any parent
-                    if not matching_parent and parents:
-                        matching_parent = parents[0]
-                    if matching_parent:
-                        g_res = self.grounding_checker.check_claim(res.reasoning, res.citation, matching_parent['raw_text'])
+                    # Match parent by document_id and concatenate its text chunks
+                    doc_parents = [p for p in parents if p['document_id'] == res.citation]
+                    if not doc_parents and parents:
+                        doc_parents = parents
+                    doc_context = "\n\n".join(p['raw_text'] for p in doc_parents)
+                    
+                    if doc_context:
+                        g_res = await self.grounding_checker.check_claim_async(res.reasoning, res.citation, doc_context)
                         grounded = g_res.entailed
                         grounding_reason = g_res.reasoning
                 
+                page_no = self._resolve_page_number(res.char_start, res.char_end, doc_parents or parents)
+                result_dict = res.model_dump()
+                result_dict["page_number"] = page_no
                 all_findings.append({
                     "agent": "absence",
                     "query": sub_query,
-                    "result": res.model_dump(),
+                    "result": result_dict,
                     "grounded": grounded,
                     "grounding_reason": grounding_reason
                 })
@@ -151,8 +236,7 @@ class QueryPipeline:
                 # Comparative agent: global search across all docs
                 context_text, parents = self._retrieve_context_for_query(sub_query)
                 
-                # Check for zero matches safety net:
-                # If some documents have no chunks in the context, run fallback scoped retrieval
+                # Fallback search safety net
                 all_docs = self._get_all_documents()
                 seen_docs = {p['document_id'] for p in parents}
                 
@@ -160,30 +244,36 @@ class QueryPipeline:
                 for doc in all_docs:
                     if doc['document_id'] not in seen_docs:
                         print(f"  Fallback search for document: {doc['source_file']}")
-                        fallback_text, _ = self._retrieve_context_for_query(sub_query, document_id=doc['document_id'])
+                        fallback_text, fallback_parents = self._retrieve_context_for_query(sub_query, document_id=doc['document_id'])
                         if fallback_text:
                             additional_context.append(fallback_text)
+                            parents.extend(fallback_parents)
                 
                 if additional_context:
                     context_text += "\n\n" + "\n\n".join(additional_context)
                     
-                res = self.comparative_agent.analyze(sub_query, context_text)
+                res = await self.comparative_agent.analyze_async(sub_query, context_text)
                 
                 # Grounding checks for each comparison item
                 items_checked = []
                 for item in res.comparisons:
                     grounded = True
                     g_res_text = ""
-                    # Find parent
-                    parent = next((p for p in parents if p['document_id'] == item.document_id), None)
-                    if parent:
-                        g_res = self.grounding_checker.check_claim(item.risk_analysis, item.citation, parent['raw_text'])
+                    # Concatenate raw texts from all retrieved parent chunks for this document
+                    doc_parents = [p for p in parents if p['document_id'] == item.document_id]
+                    doc_context = "\n\n".join(p['raw_text'] for p in doc_parents)
+                    
+                    if doc_context and item.citation and item.risk_analysis:
+                        g_res = await self.grounding_checker.check_claim_async(item.risk_analysis, item.citation, doc_context)
                         grounded = g_res.entailed
                         g_res_text = g_res.reasoning
+                    
+                    page_no = self._resolve_page_number(item.char_start, item.char_end, doc_parents)
                     items_checked.append({
                         **item.model_dump(),
                         "grounded": grounded,
-                        "grounding_reason": g_res_text
+                        "grounding_reason": g_res_text,
+                        "page_number": page_no
                     })
                     
                 all_findings.append({
@@ -196,57 +286,18 @@ class QueryPipeline:
                 })
                 
             elif agent_type in ("aggregation", "timeline"):
-                # Aggregation/Timeline: mandatory per-document fan-out retrieval
+                # Aggregation/Timeline: bounded concurrency fan-out per document
                 docs = self._get_all_documents()
-                print(f"  Fanning out per-document retrieval across {len(docs)} documents...")
+                print(f"  Fanning out per-document retrieval across {len(docs)} documents with max concurrency = {settings.max_concurrent_llm_calls}...")
                 
-                doc_findings = []
-                for doc in docs:
-                    doc_id = doc['document_id']
-                    source_file = doc['source_file']
-                    
-                    context_text, parents = self._retrieve_context_for_query(sub_query, document_id=doc_id)
-                    
-                    if agent_type == "aggregation":
-                        res = self.aggregation_agent.analyze(sub_query, context_text)
-                        # Grounding checks for aggregated items
-                        items_checked = []
-                        for item in res.items:
-                            grounded = True
-                            g_res_text = ""
-                            if item.status == "present" and item.citation and parents:
-                                g_res = self.grounding_checker.check_claim(item.reasoning, item.citation, parents[0]['raw_text'])
-                                grounded = g_res.entailed
-                                g_res_text = g_res.reasoning
-                            items_checked.append({
-                                **item.model_dump(),
-                                "grounded": grounded,
-                                "grounding_reason": g_res_text
-                            })
-                        doc_findings.append({
-                            "reasoning": res.reasoning,
-                            "items": items_checked
-                        })
-                    else:  # timeline
-                        res = self.timeline_agent.analyze(sub_query, context_text)
-                        # Grounding checks for timeline events
-                        events_checked = []
-                        for event in res.events:
-                            grounded = True
-                            g_res_text = ""
-                            if parents:
-                                g_res = self.grounding_checker.check_claim(event.obligation, event.citation, parents[0]['raw_text'])
-                                grounded = g_res.entailed
-                                g_res_text = g_res.reasoning
-                            events_checked.append({
-                                **event.model_dump(),
-                                "grounded": grounded,
-                                "grounding_reason": g_res_text
-                            })
-                        doc_findings.append({
-                            "reasoning": res.reasoning,
-                            "events": events_checked
-                        })
+                semaphore = asyncio.Semaphore(settings.max_concurrent_llm_calls)
+                
+                if agent_type == "aggregation":
+                    tasks = [self._analyze_doc_aggregation(doc, sub_query, semaphore) for doc in docs]
+                    doc_findings = await asyncio.gather(*tasks)
+                else:
+                    tasks = [self._analyze_doc_timeline(doc, sub_query, semaphore) for doc in docs]
+                    doc_findings = await asyncio.gather(*tasks)
                         
                 all_findings.append({
                     "agent": agent_type,
@@ -261,9 +312,7 @@ class QueryPipeline:
             f"Execution Plan: {plan.reasoning}\n\n"
             f"Specialist Findings:\n{str(all_findings)}"
         )
-        # Use invoke_async and wait for the result
-        import asyncio
-        result = asyncio.run(self.synthesis_agent.invoke_async(synthesis_prompt))
+        result = await self.synthesis_agent.invoke_async(synthesis_prompt)
         
         # Extract text content from result
         final_text = ""

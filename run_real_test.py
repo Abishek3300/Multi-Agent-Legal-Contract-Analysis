@@ -4,10 +4,9 @@ from query.pipeline import QueryPipeline
 
 # 1. List the paths to your 3 real documents (PDFs, DOCX, or MD)
 documents = [
-    r"C:/MyEDrive/Abi/projects/Rag/uploaded_docs/contract_001.pdf"
-# r"C:/MyEDrive/Abi/projects/Rag/uploaded_docs/contract_002.pdf",
-
-
+    r"C:/MyEDrive/Abi/projects/Rag/uploaded_docs/contract_001.pdf",
+    r"C:/MyEDrive/Abi/projects/Rag/uploaded_docs/contract_002.pdf",
+    r"C:/MyEDrive/Abi/projects/Rag/uploaded_docs/contract_010.pdf"
 ]
 
 
@@ -20,13 +19,15 @@ for idx, doc_path in enumerate(documents):
     except Exception as e:
         print(f"Error ingesting {doc_path}: {e}")
 
-print("/n--- Step 2: Querying the System ---")
+print("\n--- Step 2: Querying the System ---")
 try:
+    import asyncio
     pipeline = QueryPipeline()
-    query = "Which contracts grant audit rights, and what remedies are available if an audit reveals underpayment?"
-    answer = pipeline.execute_query(query)
+    query = "Compare the limitation of liability clauses and list all payment deadlines across these contracts."
+    answer = asyncio.run(pipeline.execute_query(query))
     
     print("/n--- Synthesized Answer ---")
     print(answer)
 except Exception as e:
     print(f"Query Error: {e}")
+    

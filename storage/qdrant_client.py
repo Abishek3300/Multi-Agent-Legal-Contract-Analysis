@@ -13,10 +13,13 @@ class QdrantClientWrapper:
 
     def init_collection(self) -> None:
         """
-        Creates or updates the Qdrant collection with named dense and sparse vectors.
+        Creates the Qdrant collection if it does not exist.
         """
-        # recreate_collection drops it if it exists and creates a new one
-        self.client.recreate_collection(
+        if not self.client.collection_exists(self.collection_name):
+            self._create_collection()
+
+    def _create_collection(self) -> None:
+        self.client.create_collection(
             collection_name=self.collection_name,
             vectors_config={
                 "dense": models.VectorParams(
@@ -37,7 +40,9 @@ class QdrantClientWrapper:
         """
         Clears all points in the collection by recreating it.
         """
-        self.init_collection()
+        if self.client.collection_exists(self.collection_name):
+            self.client.delete_collection(self.collection_name)
+        self._create_collection()
 
     def upsert_child_chunks(self, chunks: List[Dict[str, Any]]) -> None:
         """

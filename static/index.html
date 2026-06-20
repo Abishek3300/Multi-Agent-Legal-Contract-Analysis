@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Antigravity RAG 2.0 - Legal Contract Analysis</title>
+    <!-- Modern Google Typography -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <!-- FontAwesome for Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <!-- Main Style -->
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body class="dark-theme">
+    <div class="app-container">
+        <!-- Sidebar: Navigation & Document Status -->
+        <aside class="sidebar">
+            <div class="sidebar-header">
+                <div class="logo">
+                    <i class="fa-solid fa-scale-balanced logo-icon"></i>
+                    <span>RAG 2.0 Engine</span>
+                </div>
+                <p class="tagline">Multi-Agent Legal Analysis</p>
+            </div>
+            
+            <div class="nav-section">
+                <h3><i class="fa-solid fa-folder-open"></i> Ingested Contracts</h3>
+                <div id="documents-list" class="documents-list">
+                    <div class="empty-state-sidebar">
+                        <i class="fa-solid fa-database"></i>
+                        <p>No contracts ingested yet</p>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="sidebar-footer">
+                <button id="reset-db-btn" class="btn btn-danger btn-full">
+                    <i class="fa-solid fa-trash-can"></i> Reset Database
+                </button>
+            </div>
+        </aside>
+
+        <!-- Main Dashboard Content -->
+        <main class="main-content">
+            <!-- Header Section -->
+            <header class="top-header">
+                <h1>Dashboard</h1>
+                <div class="api-status">
+                    <span class="status-indicator online"></span>
+                    <span>DeepSeek V4 via OpenRouter</span>
+                </div>
+            </header>
+
+            <!-- Dashboard Grid -->
+            <div class="dashboard-grid">
+                <!-- Ingestion Panel (Upload PDFs) -->
+                <section class="card glassmorphism upload-panel">
+                    <div class="card-header">
+                        <h2><i class="fa-solid fa-cloud-arrow-up icon-gradient"></i> Ingest New Contracts</h2>
+                        <p>Upload PDF documents to parse, chunk, embed, and store in PostgreSQL and Qdrant.</p>
+                    </div>
+                    <div class="card-body">
+                        <div id="drop-zone" class="drop-zone">
+                            <i class="fa-solid fa-file-pdf upload-icon animate-bounce"></i>
+                            <p class="upload-text">Drag & drop your legal contracts here or <span class="highlight">browse files</span></p>
+                            <span class="file-limits">PDF format only</span>
+                            <input type="file" id="file-input" accept="application/pdf" multiple style="display: none;">
+                        </div>
+                        
+                        <!-- Uploading Queue Progress -->
+                        <div id="upload-progress-container" class="progress-container" style="display: none;">
+                            <div class="progress-info">
+                                <span id="progress-filename">contract_001.pdf</span>
+                                <span id="progress-percentage">0%</span>
+                            </div>
+                            <div class="progress-bar-wrapper">
+                                <div id="progress-bar" class="progress-bar"></div>
+                            </div>
+                            <span id="progress-status" class="progress-status"><i class="fa-solid fa-spinner fa-spin"></i> Parsing layout with Docling...</span>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- Query / Search Panel -->
+                <section class="card glassmorphism query-panel">
+                    <div class="card-header">
+                        <h2><i class="fa-solid fa-circle-question icon-gradient"></i> Ask Contract Questions</h2>
+                        <p>Evaluate terms, compare risks, list timelines, and inspect presence across contracts.</p>
+                    </div>
+                    <div class="card-body">
+                        <div class="query-input-container">
+                            <textarea id="query-textarea" placeholder="e.g. Compare the limitation of liability clauses and list all payment deadlines across these contracts." rows="3"></textarea>
+                            <button id="send-query-btn" class="btn btn-primary">
+                                <i class="fa-solid fa-paper-plane"></i>
+                            </button>
+                        </div>
+                        
+                        <!-- Sample queries tags -->
+                        <div class="sample-queries">
+                            <span>Suggestions:</span>
+                            <button class="tag-query">Compare liability clauses</button>
+                            <button class="tag-query">List payment deadlines</button>
+                            <button class="tag-query">Find force majeure clauses</button>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- Results / Answer Panel -->
+                <section class="card glassmorphism results-panel full-width">
+                    <div class="card-header">
+                        <h2><i class="fa-solid fa-wand-magic-sparkles icon-gradient"></i> Synthesized Answer</h2>
+                        <div class="results-header-actions">
+                            <span id="processing-time" class="time-badge" style="display: none;">Processed in <span id="seconds">0.0</span>s</span>
+                        </div>
+                    </div>
+                    <div class="card-body">
+                        <!-- Loading skeleton -->
+                        <div id="results-skeleton" class="skeleton-loader" style="display: none;">
+                            <div class="skeleton-line title"></div>
+                            <div class="skeleton-line paragraph"></div>
+                            <div class="skeleton-line paragraph"></div>
+                            <div class="skeleton-line paragraph"></div>
+                        </div>
+
+                        <!-- Empty state -->
+                        <div id="results-empty" class="results-empty-state">
+                            <i class="fa-solid fa-keyboard animate-pulse"></i>
+                            <h3>Awaiting your query</h3>
+                            <p>Type a question above to trigger the multi-agent legal RAG reasoning engine.</p>
+                        </div>
+
+                        <!-- Real Markdown/Text Output -->
+                        <div id="results-output" class="results-output-text" style="display: none;">
+                            <!-- Injected by script.js -->
+                        </div>
+                    </div>
+                </section>
+            </div>
+        </main>
+    </div>
+
+    <!-- Alert Modal notifications -->
+    <div id="toast" class="toast" style="display: none;">
+        <span id="toast-icon"></span>
+        <span id="toast-message">Message goes here</span>
+    </div>
+    <script src="/static/script.js" defer></script>
+</body>
+</html>

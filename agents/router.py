@@ -1,9 +1,7 @@
 from typing import List, Literal
 from pydantic import BaseModel, Field
-from strands import Agent
-from strands.models.gemini import GeminiModel
-from google.genai import Client
 from config.settings import settings
+from strands import Agent
 
 class SubTask(BaseModel):
     agent: Literal["absence", "comparative", "aggregation", "timeline"] = Field(
@@ -27,16 +25,11 @@ class QueryRouter:
     specialist agents (Absence, Comparative, Aggregation, Timeline).
     """
     def __init__(self):
-        # Ensure settings are validated first
-        if not settings.gemini_api_key or settings.gemini_api_key == "your_gemini_api_key_here":
-            raise ValueError(
-                "GEMINI_API_KEY is not configured in config/.env. "
-                "Please replace the placeholder with a valid Gemini API key."
-            )
+        from agents.model_factory import get_llm_model
+        from config.settings import validate_settings
+        validate_settings()
         
-        # Initialize official GenAI client and Strands Gemini wrapper
-        client = Client(api_key=settings.gemini_api_key)
-        self.model = GeminiModel(client=client, model_id=settings.gemini_model_id)
+        self.model = get_llm_model()
         
         self.agent = Agent(
             model=self.model,
@@ -56,3 +49,6 @@ class QueryRouter:
         
     def route_query(self, query: str) -> ExecutionPlan:
         return self.agent.structured_output(ExecutionPlan, prompt=query)
+
+    async def route_query_async(self, query: str) -> ExecutionPlan:
+        return await self.agent.structured_output_async(ExecutionPlan, prompt=query)
